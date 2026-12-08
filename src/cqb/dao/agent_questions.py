@@ -60,14 +60,16 @@ class AgentQuestionDao:
         ).fetchone()
         return _to_question(row) if row else None
 
-    def list_open(self, source_id: str, root_thread_id: str | None = None, limit: int = 50) -> list[AgentQuestion]:
+    def list_open(self, source_id: str, root_thread_id: str | None = None, limit: int | None = 50) -> list[AgentQuestion]:
         sql = "SELECT * FROM agent_questions WHERE source_id=? AND state=?"
         args: list[object] = [source_id, _PENDING]
         if root_thread_id is not None:
             sql += " AND root_thread_id=?"
             args.append(root_thread_id)
-        sql += " ORDER BY created_at DESC, display_no DESC LIMIT ?"
-        args.append(limit)
+        sql += " ORDER BY created_at DESC, display_no DESC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            args.append(limit)
         return [_to_question(r) for r in self._conn.execute(sql, args)]
 
     def list_open_for_thread(self, source_id: str, thread_id: str) -> list[AgentQuestion]:
@@ -141,12 +143,6 @@ class AgentQuestionDao:
 
     def set_queued(self, agent_question_id: str, queued: int) -> None:
         self._conn.execute("UPDATE agent_questions SET queued=? WHERE agent_question_id=?", (queued, agent_question_id))
-
-    def list_waiting(self, source_id: str) -> list[AgentQuestion]:
-        rows = self._conn.execute(
-            "SELECT * FROM agent_questions WHERE source_id=? AND state=? AND queued<>0", (source_id, _PENDING)
-        )
-        return [_to_question(r) for r in rows]
 
     def list_queued(self, source_id: str) -> list[AgentQuestion]:
         rows = self._conn.execute(

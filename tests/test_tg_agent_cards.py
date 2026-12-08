@@ -528,3 +528,40 @@ def test_text_reply_to_fallback_card_is_staged(conn):
             await st.pump()
             assert q_of(st, qid).staged == "my answer"
     run(main())
+
+
+def test_restart_reposts_deleted_pending_card(conn):
+    async def main():
+        async with make_stack(conn, thread("r1")) as st:
+            [qid] = await posted(st)
+            old = card_of(st, qid)
+            st.fake.messages[old]["deleted"] = True
+            task = asyncio.create_task(st.agent_cards.run())
+            try:
+                for _ in range(100):
+                    if card_of(st, qid) != old:
+                        break
+                    await asyncio.sleep(.01)
+                assert card_of(st, qid) != old
+                assert "Where to store" in text_of(st, qid)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    run(main())
+
+
+def test_failed_refresh_remains_queued_for_retry(conn):
+    async def main():
+        async with make_stack(conn, thread("r1")) as st:
+            [qid] = await posted(st)
+            original = st.agent_cards._poster.sync
+            async def fail(*args, **kwargs):
+                raise OSError("temporary")
+            st.agent_cards._poster.sync = fail
+            st.agent_cards.mark(qid)
+            await st.agent_cards.process()
+            assert qid in st.agent_cards._dirty
+            st.agent_cards._poster.sync = original
+            await st.agent_cards.process()
+            assert qid not in st.agent_cards._dirty
+    run(main())

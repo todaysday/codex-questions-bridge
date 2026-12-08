@@ -73,8 +73,12 @@ class AgentQuestionCards:
                 self.mark(q.agent_question_id)
 
     async def run(self) -> None:
-        for q in self._questions.waiting_answers():
-            self.mark(q.agent_question_id)
+        for q in self._questions.open_questions(limit=None):
+            try:
+                await self.refresh_card(q.agent_question_id)
+            except Exception as exc:
+                log.warning("agent card %s not updated: %s", q.agent_question_id, type(exc).__name__)
+                self._dirty[q.agent_question_id] = None
         self._wake.set()
         while True:
             try:
@@ -89,13 +93,13 @@ class AgentQuestionCards:
             self.mark(agent_question_id)
         for q in self._questions.postable_without_card():
             self.mark(q.agent_question_id)
-        while self._dirty:
-            agent_question_id = next(iter(self._dirty))
-            del self._dirty[agent_question_id]
+        for agent_question_id in list(self._dirty):
+            self._dirty.pop(agent_question_id, None)
             try:
                 await self.refresh_card(agent_question_id)
             except Exception as exc:
                 log.warning("agent card %s not updated: %s", agent_question_id, type(exc).__name__)
+                self._dirty[agent_question_id] = None
 
     async def refresh_card(self, agent_question_id: str, fresh: bool = False) -> None:
         """Edit the card; `fresh`: delete its old messages first and post the card anew (`/questions`)."""

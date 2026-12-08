@@ -86,7 +86,7 @@ class AgentQuestionService:
     def get(self, agent_question_id: str) -> AgentQuestion | None:
         return self._questions.get(agent_question_id)
 
-    def open_questions(self, root_thread_id: str | None = None, limit: int = 20) -> list[AgentQuestion]:
+    def open_questions(self, root_thread_id: str | None = None, limit: int | None = 20) -> list[AgentQuestion]:
         return self._questions.list_open(self._source, root_thread_id, limit)
 
     def open_count(self) -> int:
@@ -94,9 +94,6 @@ class AgentQuestionService:
 
     def postable_without_card(self, limit: int = 50) -> list[AgentQuestion]:
         return self._questions.list_postable(self._source, limit)
-
-    def waiting_answers(self) -> list[AgentQuestion]:
-        return self._questions.list_waiting(self._source)
 
     def bind_card_messages(self, agent_question_id: str, ids: list[int]) -> None:
         self._questions.set_card_messages(agent_question_id, ids)
