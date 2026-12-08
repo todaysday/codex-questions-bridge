@@ -1,32 +1,4 @@
-"""Agent-message questions: the "Question / Answer question" cards of the Codex apps.
-
-Findings (schema v2 ThreadItem -> agentMessage, checked on the real daemon, read-only):
-* The card is NOT an item/tool/requestUserInput server request. It is a thread item
-  {"type": "agentMessage", "phase": "final_answer", "delivery": "async", "text": ..., "questions": [...]}.
-  Each question is {"title": str, "options": [str, ...] | null}: no id, no flags, options are plain strings,
-  and no multi-select exists. The question's identity is its zero-based index inside the message.
-* It does not block the turn: the thread stays `active` with no waitingOnUserInput flag, then goes idle.
-  The owner answers with a normal user message, stored as a `userMessage` item after the agentMessage.
-  So a question is pending while no userMessage follows its agentMessage in the thread.
-* The app's answer text (what the Bridge must reproduce, see codex/agent_reply.py) is
-  `<send_user_message_question_reply>\\n[{"questionItemId": "[\\"request_user_input_async\\",\\"<agentMessage item id>\\",<index>]",
-  "question": <title>, "answer": <option or free text>}]\\n</send_user_message_question_reply>\\n`.
-  The app sends one message per answered question. The Bridge does the same: every question of a message is its
-  own row (item id + index), has its own card and Q number, and is staged, confirmed and sent on its own.
-  A reply message names its question in questionItemId, which marks exactly that question answered; a user
-  message that names none answers every question before it.
-* Only roots were seen with such items: 0 of 1581 items in 40 subagent threads, so only roots are scanned.
-* thread/items/list (descending, no turnId) walks the whole thread newest-first and works on notLoaded and
-  archived threads without resume or subscribe; a limit-1 call costs about 5 ms.
-
-Detection reads items only: a limit-1 probe tells whether the newest item changed since the last look, and
-only then pages of 40 are walked newest-first, stopping at the first userMessage that names no question
-(everything older is answered), at the item seen last time, or after 5 pages. A reply message that names
-questions answers those and the walk goes on. Triggers: a status broadcast of a root (debounced)
-and a periodic sweep over roots that are working, recently updated or hold a pending question (at most
-25 per sweep, the least recently read first). Kept in memory per thread: one item id and one time.
-Message text is never stored or logged: only titles and options (cut) of pending questions.
-"""
+"""Track asynchronous agent questions and retain them until an explicit answer."""
 
 import asyncio
 import hashlib
@@ -50,10 +22,7 @@ from cqb.services.questions import QuestionError, with_answer_suffix
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 40
-MAX_PAGES = 5
-MAX_PER_THREAD = 3  # agent messages with pending questions kept per scan of one thread
 SWEEP_MAX_THREADS = 25
-RECENT_SECONDS = 600
 DEBOUNCE_SECONDS = 1.0
 MAX_TRACKED = 1024
 MAX_DIRTY = 256
@@ -76,7 +45,6 @@ class _Found:
 class _Walk:
     found: list[_Found]  # newest first
     answered: set[tuple[str, int]]  # (item id, index) named by reply messages
-    sweep: bool  # a user message naming no question was met: every older question is answered
     newest: str | None
 
 
@@ -102,6 +70,7 @@ class AgentQuestionService:
         self._seen: OrderedDict[str, tuple[str, float]] = OrderedDict()  # thread -> (newest item id, read at)
         self._dirty: dict[str, None] = {}
         self._wake = asyncio.Event()
+        self._send_lock = asyncio.Lock()
         self._question_hooks: list[Hook] = []
         self._closed_hooks: list[Hook] = []
 
@@ -125,6 +94,9 @@ class AgentQuestionService:
 
     def postable_without_card(self, limit: int = 50) -> list[AgentQuestion]:
         return self._questions.list_postable(self._source, limit)
+
+    def waiting_answers(self) -> list[AgentQuestion]:
+        return self._questions.list_waiting(self._source)
 
     def bind_card_messages(self, agent_question_id: str, ids: list[int]) -> None:
         self._questions.set_card_messages(agent_question_id, ids)
@@ -172,10 +144,15 @@ class AgentQuestionService:
         now = self._now()
         for q in self._questions.list_open_in_archived(self._source):
             await self._close(q, AgentQuestionState.STALE)
-        roots = self._questions.scan_roots(self._source, now - RECENT_SECONDS)
+        roots = self._questions.scan_roots(self._source)
         roots.sort(key=lambda t: self._seen[t][1] if t in self._seen else 0.0)  # stable: never read first
         for thread_id in roots[:SWEEP_MAX_THREADS]:
             await self.scan_thread(thread_id)
+        for q in self._questions.list_queued(self._source):
+            try:
+                await self._send_queued(q)
+            except QuestionError:
+                pass
         self._questions.prune_closed(self._source, now - PRUNE_AFTER_SECONDS)
 
     async def _guarded(self, step: Callable[[], Awaitable[None]]) -> None:
@@ -195,12 +172,21 @@ class AgentQuestionService:
 
     async def scan_thread(self, thread_id: str) -> None:
         """Newest items of one root -> pending/answered questions. Never resumes or subscribes."""
-        known = self._seen[thread_id][0] if thread_id in self._seen else None
+        known = self._seen[thread_id][0] if thread_id in self._seen else self._questions.cursor(self._source, thread_id)
         try:
             if known is not None:
                 probe = await self._items(thread_id, 1, None)
-                first = _item_id((probe.get("data") or [None])[0])
+                entry = (probe.get("data") or [None])[0]
+                first = _item_id(entry)
                 if first == known:
+                    item = entry.get("item") if isinstance(entry, dict) else None
+                    parsed = agent_questions_from_item(item)
+                    if parsed:
+                        thread = self._threads.get(self._source, thread_id)
+                        root = thread.root_thread_id if thread else thread_id
+                        found = _Found(known, str(entry.get("turnId") or ""), tuple(enumerate(parsed)))
+                        for index, question in found.questions:
+                            await self._add(thread_id, root, found, index, question)
                     self._remember(thread_id, known)
                     return
             walk = await self._walk(thread_id, known)
@@ -212,27 +198,27 @@ class AgentQuestionService:
         except Exception as exc:  # timeout and the like: the next trigger reads again
             log.debug("agent question read failed: %s", type(exc).__name__)
             return
-        if walk.newest is not None:
-            self._remember(thread_id, walk.newest)
         thread = self._threads.get(self._source, thread_id)
         root = thread.root_thread_id if thread else thread_id
         for f in reversed(walk.found):  # oldest message first, so cards come out in the thread's order
             for index, item in f.questions:
                 await self._add(thread_id, root, f, index, item)
-        if walk.answered or walk.sweep:
-            still = {(f.item_id, i) for f in walk.found for i, _ in f.questions}
+        if walk.answered:
             for q in self._questions.list_open_for_thread(self._source, thread_id):
                 key = (q.item_id, q.index)
-                if key in walk.answered or (walk.sweep and key not in still):
+                if key in walk.answered:
                     await self._close(q, AgentQuestionState.ANSWERED)
+        if walk.newest is not None:
+            self._questions.set_cursor(self._source, thread_id, walk.newest)
+            self._remember(thread_id, walk.newest)
 
     async def _walk(self, thread_id: str, known: str | None) -> _Walk:
-        """Newest-first until a user message that names no question, the item seen last time, or the page cap."""
+        """Read back to the durable cursor, or to the pre-installation history boundary."""
         found: list[_Found] = []
         answered: set[tuple[str, int]] = set()
         newest: str | None = None
         cursor: str | None = None
-        for _ in range(MAX_PAGES):
+        while True:
             page = await self._items(thread_id, PAGE_SIZE, cursor)
             entries = page.get("data") or []
             for entry in entries:
@@ -242,22 +228,25 @@ class AgentQuestionService:
                     continue
                 newest = newest or item_id
                 if item_id == known:
-                    return _Walk(found, answered, False, newest)
+                    return _Walk(found, answered, newest)
                 if item.get("type") == "userMessage":
                     named = answered_questions(_user_text(item))
-                    if named is None:
-                        return _Walk(found, answered, True, newest)
-                    answered |= named
+                    if named is None and known is None:
+                        started = item.get("startedAtMs")
+                        if not isinstance(started, int) or started < self._questions.baseline() * 1000:
+                            return _Walk(found, answered, newest)
+                    if named is not None:
+                        answered |= named
                     continue
                 parsed = agent_questions_from_item(item)
-                if parsed is not None and len(found) < MAX_PER_THREAD:
+                if parsed is not None:
                     open_ones = tuple((i, q) for i, q in enumerate(parsed) if (item_id, i) not in answered)
                     if open_ones:
                         found.append(_Found(item_id, str(entry.get("turnId") or ""), open_ones))
             cursor = page.get("nextCursor")
             if not cursor or not entries:
                 break
-        return _Walk(found, answered, False, newest)
+        return _Walk(found, answered, newest)
 
     async def _items(self, thread_id: str, limit: int, cursor: str | None) -> dict[str, Any]:
         params: dict[str, Any] = {"threadId": thread_id, "limit": limit, "sortDirection": "desc"}
@@ -331,21 +320,37 @@ class AgentQuestionService:
         return replace(q, staged=None)
 
     async def send(self, agent_question_id: str) -> None:
-        """One message with this question's answer. A fresh read first: if the thread already moved on, nothing is sent."""
         q = self._editable(agent_question_id)
         if q.staged is None:
             raise QuestionError("Сначала выберите ответ")
-        await self.scan_thread(q.thread_id)
-        q = self._editable(agent_question_id)  # raises when the scan found it answered elsewhere
-        assert q.staged is not None
+        self._questions.set_queued(agent_question_id, 1)
+        await self._send_queued(self._questions.get(agent_question_id))
+
+    async def _send_queued(self, q: AgentQuestion) -> None:
+        async with self._send_lock:
+            q = self._questions.get(q.agent_question_id)
+            if q is None or not q.is_open or not q.queued or q.staged is None:
+                return
+            await self.scan_thread(q.thread_id)
+            q = self._questions.get(q.agent_question_id)
+            if q is None or not q.is_open:
+                raise QuestionError("Вопрос уже отвечен")
+            if not self._client.connected:
+                return
+            self._questions.set_queued(q.agent_question_id, 2)
+            await self._transmit(q)
+
+    async def _transmit(self, q: AgentQuestion) -> None:
         try:
             await self._client.send_user_message(q.thread_id, build_reply(q.item_id, q.index, q.title, with_answer_suffix(q.staged)))
-        except TimeoutError:
-            raise QuestionError("Codex не ответил: проверьте тред, прежде чем повторять") from None
-        except (NotConnected, RpcError, ValueError):
+        except (NotConnected, TimeoutError):
+            raise QuestionError("Неизвестно, доставлен ли ответ: проверьте тред Codex") from None
+        except (RpcError, ValueError):
+            self._questions.set_queued(q.agent_question_id, 0)
             raise QuestionError("Не удалось отправить в Codex") from None
-        self._questions.mark_sent(agent_question_id, self._now())
-        self._mark(q.thread_id)  # the userMessage should be visible within a second or two
+        self._questions.mark_sent(q.agent_question_id, self._now())
+        self._mark(q.thread_id)
+        await self._fire(self._question_hooks, self._questions.get(q.agent_question_id) or q)
 
     def _editable(self, agent_question_id: str) -> AgentQuestion:
         q = self._questions.get(agent_question_id)
@@ -357,6 +362,8 @@ class AgentQuestionService:
             raise QuestionError("Вопрос устарел")
         if not q.answerable:
             raise QuestionError("Вопрос слишком длинный для Telegram: ответьте в Codex")
+        if q.queued:
+            raise QuestionError("Ответ ожидает подключения Codex" if q.queued == 1 else "Проверьте доставку ответа в Codex")
         if q.sent_at is not None:
             raise QuestionError("Ответ уже отправлен; ждём подтверждения")
         return q

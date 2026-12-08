@@ -86,13 +86,10 @@ class AgentQuestionDao:
         return [_to_question(r) for r in rows]
 
     def list_postable(self, source_id: str, limit: int = 50) -> list[AgentQuestion]:
-        """Open questions without a card whose root has an open consultant topic to post it in."""
+        """Open questions that still need a Telegram card."""
         rows = self._conn.execute(
-            "SELECT q.* FROM agent_questions q JOIN consultants c ON c.source_id=q.source_id "
-            "AND c.root_thread_id=q.root_thread_id AND c.state='open' AND c.tg_topic_id IS NOT NULL "
-            "WHERE q.source_id=? AND q.card_message_id IS NULL AND q.state=? "
-            "ORDER BY q.created_at, q.display_no LIMIT ?",
-            (source_id, _PENDING, limit),
+            "SELECT * FROM agent_questions WHERE source_id=? AND card_message_id IS NULL AND state=? "
+            "ORDER BY created_at, display_no LIMIT ?", (source_id, _PENDING, limit),
         )
         return [_to_question(r) for r in rows]
 
@@ -104,13 +101,12 @@ class AgentQuestionDao:
         )
         return {r[0]: r[1] for r in rows}
 
-    def scan_roots(self, source_id: str, since: int) -> list[str]:
-        """Active roots worth reading: updated since `since`, working, or holding a pending question."""
+    def scan_roots(self, source_id: str) -> list[str]:
+        """All active roots, including those updated while the bridge was offline."""
         rows = self._conn.execute(
             "SELECT thread_id FROM codex_threads WHERE source_id=? AND parent_thread_id IS NULL "
-            "AND archive_state='active' AND (updated_at>=? OR run_state='working' OR thread_id IN "
-            "(SELECT thread_id FROM agent_questions WHERE source_id=? AND state=?)) ORDER BY updated_at DESC",
-            (source_id, since, source_id, _PENDING),
+            "AND archive_state='active' ORDER BY updated_at DESC",
+            (source_id,),
         )
         return [r[0] for r in rows]
 
@@ -126,9 +122,42 @@ class AgentQuestionDao:
             (staged, now, agent_question_id),
         )
 
+    def baseline(self) -> int:
+        row = self._conn.execute("SELECT value FROM bot_state WHERE key='agent_questions.baseline'").fetchone()
+        return int(row[0]) if row else 0
+
+    def cursor(self, source_id: str, thread_id: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT item_id FROM agent_question_cursors WHERE source_id=? AND thread_id=?", (source_id, thread_id)
+        ).fetchone()
+        return row[0] if row else None
+
+    def set_cursor(self, source_id: str, thread_id: str, item_id: str) -> None:
+        self._conn.execute(
+            "INSERT INTO agent_question_cursors VALUES (?,?,?) "
+            "ON CONFLICT(source_id,thread_id) DO UPDATE SET item_id=excluded.item_id",
+            (source_id, thread_id, item_id),
+        )
+
+    def set_queued(self, agent_question_id: str, queued: int) -> None:
+        self._conn.execute("UPDATE agent_questions SET queued=? WHERE agent_question_id=?", (queued, agent_question_id))
+
+    def list_waiting(self, source_id: str) -> list[AgentQuestion]:
+        rows = self._conn.execute(
+            "SELECT * FROM agent_questions WHERE source_id=? AND state=? AND queued<>0", (source_id, _PENDING)
+        )
+        return [_to_question(r) for r in rows]
+
+    def list_queued(self, source_id: str) -> list[AgentQuestion]:
+        rows = self._conn.execute(
+            "SELECT * FROM agent_questions WHERE source_id=? AND state=? AND queued=1 ORDER BY created_at",
+            (source_id, _PENDING),
+        )
+        return [_to_question(r) for r in rows]
+
     def mark_sent(self, agent_question_id: str, now: int) -> None:
         self._conn.execute(
-            "UPDATE agent_questions SET sent_at=?, updated_at=? WHERE agent_question_id=?",
+            "UPDATE agent_questions SET sent_at=?, updated_at=?, queued=0 WHERE agent_question_id=?",
             (now, now, agent_question_id),
         )
 
@@ -166,4 +195,5 @@ def _to_question(r: sqlite3.Row) -> AgentQuestion:
         card_message_id=r["card_message_id"],
         display_no=r["display_no"],
         card_extra_ids=extra_ids_from_text(r["card_extra_ids"]),
+        queued=int(r["queued"]),
     )

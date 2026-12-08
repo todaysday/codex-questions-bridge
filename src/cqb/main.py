@@ -158,7 +158,8 @@ async def run(
             rows=tg.registry_rows_per_page, limits=registry_limits,
         )
         cards = QuestionCards(present, keys, questions, registry, tg.chat_id, publisher.request_refresh)
-        agent_cards = AgentQuestionCards(present, keys, agent_questions, registry, tg.chat_id, publisher.request_refresh)
+        agent_cards = AgentQuestionCards(present, keys, agent_questions, registry, tg.chat_id, publisher.request_refresh,
+                                         fallback_topic=topics.topic_id)
 
         def cards_for_root(root: str) -> None:
             cards.mark_root(root)

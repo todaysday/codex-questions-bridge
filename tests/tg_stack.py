@@ -58,6 +58,7 @@ class AgentClientStub:
         self.items: dict[str, list[dict]] = {}
         self.sent: list[tuple[str, str]] = []
         self.send_error: Exception | None = None
+        self.connected = True
         self.echo = False  # a successful send appends the userMessage the daemon would store
         self.calls: list[str] = []
 
@@ -206,7 +207,8 @@ class Stack:
             self.present, self.keys, self.questions, self.registry, CHAT_ID, self.publisher.request_refresh, self.clock
         )
         self.agent_cards = AgentQuestionCards(
-            self.present, self.keys, self.agent, self.registry, CHAT_ID, self.publisher.request_refresh, self.clock
+            self.present, self.keys, self.agent, self.registry, CHAT_ID, self.publisher.request_refresh,
+            fallback_topic=self.topics.topic_id, clock=self.clock
         )
         self.consultants = ConsultantService(
             self.consultant_dao, self.threads, self.tg_topics, "s1", CHAT_ID, self.clock, persist_delay=0,

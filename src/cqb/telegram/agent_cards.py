@@ -1,6 +1,5 @@
 """Cards of agent-message questions: ONE card per question (a message with several questions gives several cards),
-posted in the consultant topic of its root and edited as the watcher sees it answered or stale. A root without an
-open consultant gets no card."""
+posted in the consultant topic or the control topic and edited when answered or stale."""
 
 import asyncio
 import logging
@@ -35,6 +34,8 @@ class AgentQuestionCards:
         registry: RegistryQuery,
         chat_id: int,
         on_change: Callable[[], None],
+        *,
+        fallback_topic: Callable[[], int | None],
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._poster = CardPoster(present, chat_id)
@@ -42,6 +43,7 @@ class AgentQuestionCards:
         self._questions = questions
         self._registry = registry
         self._on_change = on_change
+        self._fallback_topic = fallback_topic
         self._dirty: dict[str, None] = {}
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -71,6 +73,8 @@ class AgentQuestionCards:
                 self.mark(q.agent_question_id)
 
     async def run(self) -> None:
+        for q in self._questions.waiting_answers():
+            self.mark(q.agent_question_id)
         self._wake.set()
         while True:
             try:
@@ -103,15 +107,17 @@ class AgentQuestionCards:
             doc = agent_card_doc(
                 q, thread_name(row) if row else q.root_thread_id[:8], self._armed.is_armed(agent_question_id))
             ids = [q.card_message_id, *q.card_extra_ids] if q.card_message_id is not None else []
-            topic = None  # where a new card may be posted: only for an open question of an open consultant
+            topic = None
             if q.is_open and row is not None and row.consultant_state is ConsultantState.OPEN:
                 topic = row.topic_id or None
+            if q.is_open and topic is None:
+                topic = self._fallback_topic()
             if fresh and ids and topic is not None:
                 await self._poster.forget(ids)  # a failure leaves no card: the periodic pass posts it again
                 self._questions.bind_card_messages(agent_question_id, [])
                 ids = []
             if not ids and topic is None:
-                return  # no open consultant (the registry row shows ❓) or nothing actionable left to post
+                return
             await self._poster.sync(
                 ids, self._keys.bind_doc(doc), question_label(q.display_no), topic,
                 lambda new_ids: self._questions.bind_card_messages(agent_question_id, new_ids),
@@ -148,7 +154,8 @@ class AgentQuestionCards:
             await self.refresh_card(agent_question_id)
             return Reply(str(exc), alert=True)
         await self.refresh_card(agent_question_id)
-        return Reply("Отправлено в Codex; ждём подтверждения")
+        q = self._questions.get(agent_question_id)
+        return Reply("Ответ сохранён; ждём подключения Codex" if q and q.queued else "Отправлено в Codex; ждём подтверждения")
 
     async def cancel(self, agent_question_id: str) -> Reply:
         try:

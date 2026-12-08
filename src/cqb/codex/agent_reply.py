@@ -49,7 +49,7 @@ def reply_answers(user_message_text: str) -> list[str] | None:
 def answered_questions(user_message_text: str) -> set[tuple[str, int]] | None:
     """(agentMessage item id, question index) pairs a user message answers; None when it names none.
 
-    A message that names none (plain text, or a reply block that cannot be read) answers every question before it."""
+    Plain text and unreadable reply blocks do not identify a question."""
     found: set[tuple[str, int]] = set()
     for block in _BLOCK.findall(user_message_text):
         try:

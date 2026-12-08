@@ -37,3 +37,5 @@
 - Reviewed pinned agent updates and the eight-agent limit; corrected rollout-fact test expectations for the increased limit.
 
 - Reviewed paginated thread history and corrected a CI race by waiting for the fake Pico server to receive the stop message.
+
+- Reviewed durable async question delivery: persistent scan cursors, fallback cards, explicit reply matching, and queued answers on reconnect. An uncertain in-flight answer is held for manual verification to avoid duplicate execution. Live Telegram acceptance remains to be verified after deployment.

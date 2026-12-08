@@ -1,6 +1,6 @@
 """The control topic and its single self-updating registry message (design section 2.1).
 
-Nothing but that one pinned message is ever posted into the control topic.
+Question cards also use this topic when a thread has no consultant topic.
 """
 
 import asyncio
@@ -47,7 +47,7 @@ class ControlTopics:
         return self.topic_id() == topic_id
 
     async def send_registry(self, doc: Doc, rich: bool | None = None) -> SentMessage:
-        """The only post into the control topic; if the topic was deleted, recreate it and retry once."""
+        """Post the registry; if the topic was deleted, recreate it and retry once."""
         topic = self.topic_id()
         if topic is None:
             topic = await self._create()

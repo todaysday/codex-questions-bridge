@@ -99,7 +99,7 @@ def test_single_question_stage_confirm_send_and_delivered_only_after_the_user_me
             assert fake.buttons(card) == [] and q_of(st, aqid).sent_at is not None
             assert q_of(st, aqid).state is S.PENDING  # not delivered until a userMessage is seen
 
-            st.agent_client.items["r1"].append(user_item("um1", "whatever the app stored"))
+            st.agent_client.items["r1"].append(user_item("um1", st.agent_client.sent[0][1]))
             await st.agent.scan_thread("r1")
             await st.settle()
             done = text_of(st, aqid)
@@ -229,7 +229,7 @@ def test_option_press_and_closing_drop_the_armed_state_and_closed_cards_are_disc
             await st.pump()
             press(st, aqid, "Ответить текстом")
             await st.pump()
-            st.agent_client.items["r1"].append(user_item("um1"))  # answered in the Codex app
+            st.agent_client.items["r1"].append(user_item("um1", build_reply("call_1", 0, Q1[0]["title"], "answer")))  # answered in the Codex app
             await st.agent.scan_thread("r1")
             await st.settle()
             assert "следующий ответ" not in text_of(st, aqid)
@@ -292,7 +292,7 @@ def test_closing_keeps_the_whole_question_text_and_a_short_card_is_one_message(c
             assert len(ids) >= 2
             press(st, aqid, "A")  # staged "a": the card keeps both options
             await st.pump()
-            st.agent_client.items["r1"].append(user_item("um1"))
+            st.agent_client.items["r1"].append(user_item("um1", build_reply("call_1", 0, Q1[0]["title"], "answer")))
             await st.agent.scan_thread("r1")
             await st.settle()
             assert card_ids(st, aqid) == ids  # closing never removes the question text
@@ -309,7 +309,7 @@ def test_answered_elsewhere_before_confirmation(conn):
             press(st, aqid, "A")
             await st.pump()
             send_key = st.fake.button(card, "Отправить")["callback_data"]
-            st.agent_client.items["r1"].append(user_item("um1"))  # the owner answered in the Codex app
+            st.agent_client.items["r1"].append(user_item("um1", build_reply("call_1", 0, Q1[0]["title"], "answer")))  # the owner answered in the Codex app
             await st.agent.scan_thread("r1")
             await st.settle()
             text = text_of(st, aqid)
@@ -326,7 +326,7 @@ def test_confirmation_rereads_the_thread_so_an_unnoticed_answer_is_not_duplicate
             [aqid] = await posted(st)
             press(st, aqid, "A")
             await st.pump()
-            st.agent_client.items["r1"].append(user_item("um1"))  # answered, but the watcher has not looked yet
+            st.agent_client.items["r1"].append(user_item("um1", build_reply("call_1", 0, Q1[0]["title"], "answer")))  # answered, but the watcher has not looked yet
             press(st, aqid, "Отправить")
             await st.pump()
             assert st.agent_client.sent == []
@@ -361,16 +361,10 @@ def test_send_failures_keep_the_question_open_and_say_so(conn):
             await st.pump()
             assert "проверьте тред" in toasts(st)[-1] and st.agent_dao.get(aqid).sent_at is None
             st.agent_client.send_error = None
-            press(st, aqid, "Отправить")
-            await st.pump()
-            assert len(st.agent_client.sent) == 1 and st.agent_dao.get(aqid).sent_at is not None
-            assert st.fake.buttons(card_of(st, aqid)) == []
-            try:
-                await st.agent.send(aqid)
-                raise AssertionError("must refuse")
-            except Exception as exc:
-                assert "уже отправлен" in str(exc)
-            assert len(st.agent_client.sent) == 1
+            assert st.agent_dao.get(aqid).queued == 2
+            await st.agent.sweep()
+            assert st.agent_client.sent == [] and st.fake.buttons(card_of(st, aqid)) == []
+            assert "Неизвестно, доставлен ли ответ" in text_of(st, aqid)
     run(main())
 
 
@@ -392,7 +386,8 @@ def test_no_consultant_means_marker_only_then_card_when_the_consultant_opens(con
         async with make_stack(conn, thread("r1", name="Fox")) as st:
             before = len(st.fake.methods("sendMessage"))
             [aqid] = await posted(st, consultant=False)
-            assert card_of(st, aqid) is None and len(st.fake.methods("sendMessage")) == before
+            assert card_of(st, aqid) is not None and len(st.fake.methods("sendMessage")) == before + 1
+            assert st.fake.messages[card_of(st, aqid)]["thread_id"] == st.topics.topic_id()
             assert st.registry.describe("r1").pending_questions == 1  # the registry row shows ❓
             await st.settle()
             assert "❓ Fox" in st.fake.messages[st.registry_message]["text"]
@@ -411,7 +406,7 @@ def test_registry_counts_clear_when_answered(conn):
     async def main():
         async with make_stack(conn, thread("r1", name="Fox")) as st:
             await posted(st, consultant=False)
-            st.agent_client.items["r1"].append(user_item("um1"))
+            st.agent_client.items["r1"].append(user_item("um1", build_reply("call_1", 0, Q1[0]["title"], "answer")))
             await st.agent.scan_thread("r1")
             await st.settle()
             assert st.registry.describe("r1").pending_questions == 0
@@ -461,4 +456,75 @@ def test_card_spacing_agent_card_has_an_empty_line_after_the_header_and_before_t
             [aqid] = await posted(st, Q1)
             text = text_of(st, aqid)
             assert text.startswith("❓ Q1 · Fox\n\nWhere to store the settings?\n\nA. Existing table\nB. Separate table\n\n")
+    run(main())
+
+
+def test_question_survives_plain_chat_and_fallback_card_is_answerable(conn):
+    async def main():
+        async with make_stack(conn, thread("r1", name="Fox")) as st:
+            [qid] = await posted(st, consultant=False)
+            card = card_of(st, qid)
+            st.agent_client.items["r1"].append(user_item("comment", "why did the question disappear?"))
+            await st.agent.scan_thread("r1")
+            await st.settle()
+            assert q_of(st, qid).state is S.PENDING
+            assert st.fake.messages[card]["thread_id"] == st.topics.topic_id()
+            press(st, qid, "A")
+            await st.pump()
+            press(st, qid, "Отправить")
+            await st.pump()
+            assert len(st.agent_client.sent) == 1
+    run(main())
+
+
+def test_confirmed_answer_is_queued_until_connection_returns(conn):
+    async def main():
+        async with make_stack(conn, thread("r1")) as st:
+            [qid] = await posted(st)
+            st.agent_client.connected = False
+            press(st, qid, "A")
+            await st.pump()
+            press(st, qid, "Отправить")
+            await st.pump()
+            assert q_of(st, qid).queued and st.agent_client.sent == []
+            st.agent_client.connected = True
+            await st.agent.sweep()
+            await st.settle()
+            assert not q_of(st, qid).queued and q_of(st, qid).sent_at is not None
+            assert len(st.agent_client.sent) == 1
+            await st.agent.sweep()
+            assert len(st.agent_client.sent) == 1
+    run(main())
+
+
+def test_queued_answer_survives_service_restart(conn):
+    from cqb.services.agent_questions import AgentQuestionService
+
+    async def main():
+        async with make_stack(conn, thread("r1")) as st:
+            [qid] = await posted(st)
+            st.agent_client.connected = False
+            press(st, qid, "A")
+            await st.pump()
+            press(st, qid, "Отправить")
+            await st.pump()
+            assert q_of(st, qid).queued == 1
+            restarted = AgentQuestionService(st.agent_client, st.agent_dao, st.threads, "s1", clock=st.clock)
+            st.agent_client.connected = True
+            await restarted.sweep()
+            assert len(st.agent_client.sent) == 1
+            assert q_of(st, qid).sent_at is not None
+    run(main())
+
+
+def test_text_reply_to_fallback_card_is_staged(conn):
+    async def main():
+        async with make_stack(conn, thread("r1")) as st:
+            [qid] = await posted(st, consultant=False)
+            card = card_of(st, qid)
+            press(st, qid, "Ответить текстом")
+            await st.pump()
+            st.fake.push_message("my answer", st.topics.topic_id(), reply_to=card)
+            await st.pump()
+            assert q_of(st, qid).staged == "my answer"
     run(main())

@@ -20,7 +20,6 @@ MAX_QUESTION = 20000
 MAX_LABEL = 2000
 MAX_DESCRIPTION = 8000
 MAX_NAME = 80
-MAX_AGENT_QUESTIONS = 20
 MAX_AGENT_OPTIONS = 26
 MAX_AGENT_TITLE = 20000
 MAX_AGENT_OPTION = 8000
@@ -147,7 +146,7 @@ def agent_questions_from_item(raw: Any) -> tuple[AgentQuestionItem, ...] | None:
     if not isinstance(questions, list) or not questions:
         return None
     items: list[AgentQuestionItem] = []
-    for q in questions[:MAX_AGENT_QUESTIONS]:
+    for q in questions:
         options = q.get("options") if isinstance(q, dict) else None
         options = [] if options is None else options
         if not isinstance(q, dict) or not isinstance(q.get("title"), str) or not isinstance(options, list) \

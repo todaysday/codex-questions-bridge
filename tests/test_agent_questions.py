@@ -97,7 +97,7 @@ def test_answered_by_a_later_user_message(conn):
             put(fake, "r1", agent_message("call_1", Q1))
             await svc.scan_thread("r1")
             qid = svc.open_questions()[0].agent_question_id
-            put(fake, "r1", other_item("x"), user_message("answer"))
+            put(fake, "r1", other_item("x"), user_message(build_reply("call_1", 0, Q1[0]["title"], "answer")))
             await svc.scan_thread("r1")
             assert svc.get(qid).state is S.ANSWERED and svc.open_questions() == [] and svc.open_count() == 0
             assert events == [("pending", qid), ("answered", qid)]
@@ -123,7 +123,7 @@ def test_new_question_after_our_answer_closes_the_old_one_and_stays_pending_itse
         async with watcher(conn) as (svc, fake, dao, events):
             put(fake, "r1", agent_message("call_1", Q1))
             await svc.scan_thread("r1")
-            put(fake, "r1", user_message("answer"), other_item("x"), agent_message("call_2", Q1))
+            put(fake, "r1", user_message(build_reply("call_1", 0, Q1[0]["title"], "answer")), other_item("x"), agent_message("call_2", Q1))
             await svc.scan_thread("r1")
             states = {q.item_id: q.state for q in map(svc.get, [e[1] for e in events]) if q}
             assert states == {"call_1": S.ANSWERED, "call_2": S.PENDING}
@@ -135,7 +135,7 @@ def test_two_unanswered_questions_stay_pending_and_are_capped_per_thread(conn):
         async with watcher(conn) as (svc, fake, dao, events):
             put(fake, "r1", *[agent_message(f"c{i}", Q1) for i in range(5)])
             await svc.scan_thread("r1")
-            assert sorted(q.item_id for q in svc.open_questions()) == ["c2", "c3", "c4"]  # the newest three
+            assert sorted(q.item_id for q in svc.open_questions()) == ["c0", "c1", "c2", "c3", "c4"]
     run(main())
 
 
@@ -146,9 +146,9 @@ def test_the_walk_pages_back_to_the_page_cap(conn):
             await svc.scan_thread("r1")
             assert [q.item_id for q in svc.open_questions()] == ["deep"] and len(item_calls(fake)) == 3
         async with watcher(conn, thread("r2")) as (svc, fake, dao, events):
-            put(fake, "r2", agent_message("too-deep", Q1), *[other_item(f"g{i}") for i in range(aq.PAGE_SIZE * aq.MAX_PAGES)])
+            put(fake, "r2", agent_message("too-deep", Q1), *[other_item(f"g{i}") for i in range(aq.PAGE_SIZE * 5)])
             await svc.scan_thread("r2")
-            assert svc.open_questions("r2") == [] and len(item_calls(fake)) == aq.MAX_PAGES  # a hard cap on reading
+            assert [q.item_id for q in svc.open_questions("r2")] == ["too-deep"] and len(item_calls(fake)) == 6
     run(main())
 
 
@@ -179,7 +179,7 @@ def test_sweep_picks_working_recent_and_pending_roots_only(conn):
             for t in ("fresh", "stale-idle", "old-working", "archived"):
                 put(fake, t, other_item("x"))
             await svc.sweep()
-            assert sorted(p["threadId"] for p in item_calls(fake)) == ["fresh", "old-working"]
+            assert sorted(p["threadId"] for p in item_calls(fake)) == ["fresh", "old-working", "stale-idle"]
             # a pending question keeps its thread in the sweep however old it is
             put(fake, "stale-idle", agent_message("c1", Q1))
             await svc.scan_thread("stale-idle")
@@ -255,7 +255,7 @@ def test_logs_have_ids_and_counts_but_never_text(conn, caplog):
         async with watcher(conn) as (svc, fake, dao, events):
             put(fake, "r1", agent_message("call_1", Q1, text="PRIVATE-MESSAGE"))
             await svc.scan_thread("r1")
-            put(fake, "r1", user_message("PRIVATE-ANSWER"))
+            put(fake, "r1", user_message(build_reply("call_1", 0, Q1[0]["title"], "PRIVATE-ANSWER")))
             await svc.scan_thread("r1")
     run(main())
     log = caplog.text
@@ -292,7 +292,7 @@ def test_item_parser_shapes():
         assert agent_questions_from_item(bad) is None
     many = agent_message("i", [{"title": str(n), "options": []} for n in range(25)])
     items = agent_questions_from_item(many)
-    assert len(items) == 20 and [i.title for i in items] == [str(n) for n in range(20)]  # positions are indexes
+    assert len(items) == 25 and [i.title for i in items] == [str(n) for n in range(25)]
 
 
 def test_memory_stays_bounded(conn, monkeypatch):
@@ -320,7 +320,7 @@ def test_run_loop_reacts_to_status_events_and_sweeps_periodically(conn):
                 put(fake, "r2", agent_message("c2", Q1))
                 await svc.handle(ThreadStatusChanged("r2", False, False, RunState.IDLE))
                 await wait_until(lambda: any(q.thread_id == "r2" for q in svc.open_questions()))
-                put(fake, "r2", user_message("answer"))
+                put(fake, "r2", user_message(build_reply("c2", 0, Q1[0]["title"], "answer")))
                 await wait_until(lambda: [q for q in svc.open_questions() if q.thread_id == "r2"] == [])
             finally:
                 task.cancel()
@@ -338,7 +338,7 @@ def test_dao_unique_key_counts_postable_and_prune(conn):
             q = svc.open_questions()[0]
             assert dao.insert_if_new(q) is False  # (source, thread, item, index) is the key
             assert dao.open_counts_by_root("s1") == {"r1": 1}
-            assert dao.list_postable("s1") == []  # no open consultant topic
+            assert [x.agent_question_id for x in dao.list_postable("s1")] == [q.agent_question_id]
             conn.execute("INSERT INTO consultants (consultant_id, source_id, root_thread_id, tg_chat_id, tg_topic_id, pico_session_key, state, created_at, updated_at) VALUES (1,'s1','r1',1,5,'cqb-x','open',1,1)")
             assert [x.agent_question_id for x in dao.list_postable("s1")] == [q.agent_question_id]
             dao.set_card_messages(q.agent_question_id, [77, 78, 79])
@@ -426,8 +426,8 @@ def test_a_plain_user_message_answers_every_question_before_it_but_not_the_ones_
             await svc.scan_thread("r1")
             put(fake, "r1", user_message("just text, no question id"), agent_message("m2", Q3[:2]))
             await svc.scan_thread("r1")
-            assert sorted((q.item_id, q.index) for q in svc.open_questions("r1")) == [("m2", 0), ("m2", 1)]
-            assert [e[0] for e in events].count("answered") == 3
+            assert sorted((q.item_id, q.index) for q in svc.open_questions("r1")) == [("m1", 0), ("m1", 1), ("m1", 2), ("m2", 0), ("m2", 1)]
+            assert [e[0] for e in events].count("answered") == 0
     run(main())
 
 
@@ -485,3 +485,41 @@ def test_reply_answers_extracts_only_standalone_well_formed_replies():
     assert reply_answers("prefix " + a) is None
     assert reply_answers("<send_user_message_question_reply>invalid</send_user_message_question_reply>") is None
     assert reply_answers('<send_user_message_question_reply>[{"question":"Q"}]</send_user_message_question_reply>') is None
+
+
+def test_cursor_recovers_questions_after_restart_and_later_chat(conn):
+    async def main():
+        async with watcher(conn) as (svc, fake, dao, events):
+            put(fake, "r1", other_item("before"))
+            await svc.scan_thread("r1")
+            put(fake, "r1", agent_message("missed", Q1), user_message("unrelated"))
+            restarted = AgentQuestionService(svc._client, dao, ThreadDao(conn), "s1", clock=Clock(), debounce=0)
+            await restarted.scan_thread("r1")
+            assert [q.item_id for q in restarted.open_questions("r1")] == ["missed"]
+            await restarted.scan_thread("r1")
+            assert len(restarted.open_questions("r1")) == 1
+    run(main())
+
+
+def test_question_added_to_latest_item_is_detected_without_new_id(conn):
+    async def main():
+        async with watcher(conn) as (svc, fake, dao, events):
+            put(fake, "r1", agent_message("same", None))
+            await svc.scan_thread("r1")
+            fake.items["r1"][0]["item"]["questions"] = Q1
+            await svc.scan_thread("r1")
+            assert [q.item_id for q in svc.open_questions()] == ["same"]
+    run(main())
+
+
+def test_first_scan_recovers_post_install_question_followed_by_chat(conn):
+    async def main():
+        async with watcher(conn) as (svc, fake, dao, events):
+            comment = user_message("unrelated")
+            comment["startedAtMs"] = (dao.baseline() + 1) * 1000
+            old = user_message("old")
+            old["startedAtMs"] = (dao.baseline() - 1) * 1000
+            put(fake, "r1", agent_message("obsolete", Q1), old, agent_message("new", Q1), comment)
+            await svc.scan_thread("r1")
+            assert [q.item_id for q in svc.open_questions()] == ["new"]
+    run(main())

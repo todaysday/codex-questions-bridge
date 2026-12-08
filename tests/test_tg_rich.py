@@ -294,7 +294,7 @@ def test_stale_and_agent_final_lines_have_dividers_and_classic_has_none(conn):
             await press(st, msg, "A")
             await press(st, msg, "Отправить")
             assert re.search(r"</p><hr/><p>📤 Ответ отправлен", st.fake.messages[msg]["rich"])
-            st.agent_client.items["r1"].append(user_item("um1", "whatever the app stored"))
+            st.agent_client.items["r1"].append(user_item("um1", st.agent_client.sent[0][1]))
             await st.agent.scan_thread("r1")
             await st.settle()
             assert re.search(r"</p><hr/><p>✅ Доставлено: ответ появился в треде", st.fake.messages[msg]["rich"])

@@ -87,7 +87,7 @@ class AgentQuestion:
     gives several of these, each with its own number, card and answer. They never block the turn.
 
     Identity is the message item id plus `index` (the question's position in the message). Pending until a
-    userMessage answers it: one that names it (questionItemId), or a later one that names no question at all.
+    userMessage names it in questionItemId.
     `staged` is the owner's choice; `sent_at` is set once the answer message was sent (not yet seen).
     """
 
@@ -109,6 +109,7 @@ class AgentQuestion:
     card_message_id: int | None = None  # the first message of the card
     display_no: int = 0  # `Q<n>`, shared with request_user_input questions of the same root
     card_extra_ids: tuple[int, ...] = ()  # continuation messages of a long card
+    queued: int = 0  # 1: waiting for connection; 2: delivery outcome unknown
 
     @property
     def is_open(self) -> bool:

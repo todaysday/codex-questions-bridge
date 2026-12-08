@@ -152,6 +152,13 @@ class Router:
         if self._topics.is_control(m.thread_id):
             if command == "threads":
                 await self._threads_command(m)
+            elif m.reply_to_message_id is not None:
+                reply = await self._agent_cards.stage_text(m.reply_to_message_id, m.text)
+                if reply is not None:
+                    if reply.doc is not None:
+                        await self._present.send(self._cfg.chat_id, reply.doc, thread_id=m.thread_id)
+                    elif reply.text:
+                        await self._say(m, reply.text)
         else:
             await self._consultant_message(m, command)
 

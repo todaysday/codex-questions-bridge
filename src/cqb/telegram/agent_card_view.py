@@ -19,7 +19,7 @@ def render_agent_card(q: AgentQuestion, thread_name: str, armed: bool = False) -
 def agent_card_doc(q: AgentQuestion, thread_name: str, armed: bool = False) -> Doc:
     header = card_header(q.display_no, thread_name, _tag(q))
     root, qid = q.root_thread_id, q.agent_question_id
-    can_choose = q.is_open and q.answerable and q.sent_at is None and q.staged is None
+    can_choose = q.is_open and q.answerable and q.sent_at is None and not q.queued and q.staged is None
     buttons = [option_button(i, "aopt", root, f"{qid}:{i}") for i in range(len(q.options))] if can_choose else None
     closing = q.state in (S.ANSWERED, S.STALE) or q.sent_at is not None
     blocks: list[Para | Row | Divider | Blank] = [
@@ -28,7 +28,7 @@ def agent_card_doc(q: AgentQuestion, thread_name: str, armed: bool = False) -> D
     ]
     if can_choose:
         blocks.append(text_row(armed, "aother", root, qid))
-    elif q.is_open and q.answerable and q.sent_at is None:  # staged: send or cancel
+    elif q.is_open and q.answerable and q.sent_at is None and not q.queued:  # staged: send or cancel
         blocks.append(confirm_row("asend", "acancel", root, qid))
     return Doc(tuple(blocks))
 
@@ -46,6 +46,9 @@ def _status(q: AgentQuestion, armed: bool) -> str:
         return "⌛ Вопрос устарел: тред архивирован или недоступен."
     if not q.answerable:
         return "Вопрос слишком длинный для Telegram: ответьте в Codex."
+    if q.queued:
+        return ("Ответ сохранён и будет отправлен после подключения Codex." if q.queued == 1
+                else "Неизвестно, доставлен ли ответ. Проверьте тред Codex.")
     if q.sent_at is not None:
         return join_lines("📤 Ответ отправлен в Codex, ждём подтверждения (сообщение пользователя в треде).", _chosen(q))
     if q.staged is not None:

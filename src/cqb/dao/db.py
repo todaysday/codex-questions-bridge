@@ -168,6 +168,11 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE consultants ADD COLUMN opening_message_id INTEGER;
     """,
+    """
+    ALTER TABLE agent_questions ADD COLUMN queued INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE agent_question_cursors (source_id TEXT NOT NULL, thread_id TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY(source_id, thread_id));
+    INSERT INTO bot_state(key, value) VALUES ('agent_questions.baseline', strftime('%s', 'now'));
+    """,
 )
 
 
